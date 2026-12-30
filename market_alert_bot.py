@@ -18,7 +18,7 @@ import feedparser
 from transformers import pipeline
 
 # ---------------- CONFIGURATION ----------------
-NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "your_secret_ntfy_topic_here")
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "my_new_bot_999")
 SCAN_INTERVAL_MINUTES = 15       # Runs a full scan every 15 minutes (local loop mode)
 CRYPTO_INTERVAL = "15m"          # Binance interval: 15m, 1h, 4h
 MARKET_INTERVAL = "15m"          # yfinance interval for NSE, US, Indices: 15m, 1h, 1d
