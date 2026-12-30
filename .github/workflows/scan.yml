@@ -48,7 +48,7 @@ jobs:
       - name: Run market alert bot
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-        run: python market_alert_bot.py --test
+        run: python market_alert_bot.py --once
 
       - name: Upload trade journal artifact (if updated)
         if: always() && hashFiles('trade_journal.csv') != ''
