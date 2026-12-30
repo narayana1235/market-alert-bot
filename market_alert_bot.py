@@ -19,15 +19,19 @@ from transformers import pipeline
 
 # ---------------- CONFIGURATION ----------------
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "your_secret_ntfy_topic_here")
-SCAN_INTERVAL_MINUTES = 15       # Runs a full scan every 15 minutes
+SCAN_INTERVAL_MINUTES = 15       # Runs a full scan every 15 minutes (local loop mode)
 CRYPTO_INTERVAL = "15m"          # Binance interval: 15m, 1h, 4h
 MARKET_INTERVAL = "15m"          # yfinance interval for NSE, US, Indices: 15m, 1h, 1d
 TOP_CRYPTO_COUNT = 30            # Top N USDT pairs by 24h volume
 
-# Strict "Huge Signal Only" Thresholds
-VOLUME_MULTIPLIER = 2.5          # Volume >= 2.5x 20-period average
-ATR_BODY_MULTIPLIER = 1.5        # Candle body >= 1.5x ATR
-MIN_NEWS_SCORE = 0.25            # FinBERT sentiment threshold (+0.25 bullish / -0.25 bearish)
+# Balanced + Mega-Breakout Thresholds
+VOLUME_MULTIPLIER = 1.8          # Standard: Volume >= 1.8x 20-period average
+ATR_BODY_MULTIPLIER = 1.1        # Standard: Candle body >= 1.1x ATR
+MIN_NEWS_SCORE = 0.10            # FinBERT sentiment threshold (+0.10 bullish / -0.10 bearish)
+
+# Mega-Breakout Bypass (fires even if FinBERT news is neutral)
+MEGA_VOLUME_MULTIPLIER = 3.5     # Volume >= 3.5x 20-period average
+MEGA_ATR_BODY_MULTIPLIER = 1.8   # Candle body >= 1.8x ATR
 REQUIRE_SQUEEZE_RELEASE = False  # True = only alert on fresh squeeze fire
 
 FORCE_SCAN_ALL = False           # True = ignore market-hours checks for testing
@@ -408,6 +412,9 @@ def evaluate_signal(
     news_bullish = news_score >= MIN_NEWS_SCORE
     news_bearish = news_score <= -MIN_NEWS_SCORE
 
+    mega_vol = (vol_ratio >= MEGA_VOLUME_MULTIPLIER) if has_vol else True
+    mega_breakout = mega_vol and (body >= MEGA_ATR_BODY_MULTIPLIER * last["atr"])
+
     bullish = (
         last["close"] > last["open"]
         and last["close"] > last["ema50"] > last["ema200"]
@@ -417,7 +424,7 @@ def evaluate_signal(
         and vol_spike
         and strong_candle
         and sqz_bullish
-        and news_bullish
+        and (news_bullish or mega_breakout)
     )
 
     bearish = (
@@ -429,7 +436,7 @@ def evaluate_signal(
         and vol_spike
         and strong_candle
         and sqz_bearish
-        and news_bearish
+        and (news_bearish or mega_breakout)
     )
 
     price = float(last["close"])
@@ -440,6 +447,7 @@ def evaluate_signal(
     if bullish:
         sl = price - (1.5 * atr)
         tp = price + (3.0 * atr)
+        title_prefix = "MEGA BULLISH (NEWS BYPASS)" if (mega_breakout and not news_bullish) else "HUGE BULLISH"
         msg = (
             f"Market: {market}\n"
             f"Price: {fmt_price(price, currency, usdt_inr)}\n"
@@ -450,7 +458,7 @@ def evaluate_signal(
             f"SL: {fmt_price(sl, currency, usdt_inr)}\n"
             f"Target: {fmt_price(tp, currency, usdt_inr)}"
         )
-        if send_ntfy(f"HUGE BULLISH: {symbol}", msg, priority="high", tags="rocket,green_circle"):
+        if send_ntfy(f"{title_prefix}: {symbol}", msg, priority="high", tags="rocket,green_circle"):
             record_alert(symbol, "BULLISH")
             log_trade_journal(
                 market, symbol, "BULLISH", currency,
@@ -462,6 +470,7 @@ def evaluate_signal(
     elif bearish:
         sl = price + (1.5 * atr)
         tp = price - (3.0 * atr)
+        title_prefix = "MEGA BEARISH (NEWS BYPASS)" if (mega_breakout and not news_bearish) else "HUGE BEARISH"
         msg = (
             f"Market: {market}\n"
             f"Price: {fmt_price(price, currency, usdt_inr)}\n"
@@ -472,7 +481,7 @@ def evaluate_signal(
             f"SL: {fmt_price(sl, currency, usdt_inr)}\n"
             f"Target: {fmt_price(tp, currency, usdt_inr)}"
         )
-        if send_ntfy(f"HUGE BEARISH: {symbol}", msg, priority="high", tags="warning,red_circle"):
+        if send_ntfy(f"{title_prefix}: {symbol}", msg, priority="high", tags="warning,red_circle"):
             record_alert(symbol, "BEARISH")
             log_trade_journal(
                 market, symbol, "BEARISH", currency,
@@ -539,8 +548,7 @@ def scan_crypto():
     news_score, headline = get_market_news_sentiment("CRYPTO")
 
     if abs(news_score) < MIN_NEWS_SCORE:
-        logging.info(f"Crypto news neutral ({news_score:+.3f}). Skipping crypto chart scan.")
-        return
+        logging.info(f"Crypto news neutral ({news_score:+.3f}). Scanning for mega breakouts only...")
 
     try:
         pairs = get_top_binance_pairs(TOP_CRYPTO_COUNT)
@@ -563,8 +571,7 @@ def scan_yfinance_group(
 ):
     news_score, headline = get_market_news_sentiment(news_category)
     if abs(news_score) < MIN_NEWS_SCORE:
-        logging.info(f"{news_category} news neutral ({news_score:+.3f}). Skipping {market_label} scan.")
-        return
+        logging.info(f"{news_category} news neutral ({news_score:+.3f}). Scanning {market_label} for mega breakouts only...")
 
     raw = yf.download(
         tickers=tickers,
