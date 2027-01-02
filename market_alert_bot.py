@@ -22,9 +22,9 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "my_new_bot_999")
 SCAN_INTERVAL_MINUTES = 15       # Runs a full scan every 15 minutes (local loop mode)
 CRYPTO_INTERVAL = "15m"          # Binance interval: 15m, 1h, 4h
 MARKET_INTERVAL = "15m"          # yfinance interval for NSE, US, Indices: 15m, 1h, 1d
-TOP_CRYPTO_COUNT = 30            # Top N USDT pairs by 24h volume
+TOP_CRYPTO_COUNT = 30            # Top N USDT pairs for full EMA/FinBERT scan
 
-# Balanced + Mega-Breakout Thresholds
+# Balanced + Mega-Breakout Thresholds (Main Scanner)
 VOLUME_MULTIPLIER = 1.8          # Standard: Volume >= 1.8x 20-period average
 ATR_BODY_MULTIPLIER = 1.1        # Standard: Candle body >= 1.1x ATR
 MIN_NEWS_SCORE = 0.10            # FinBERT sentiment threshold (+0.10 bullish / -0.10 bearish)
@@ -33,6 +33,14 @@ MIN_NEWS_SCORE = 0.10            # FinBERT sentiment threshold (+0.10 bullish / 
 MEGA_VOLUME_MULTIPLIER = 3.5     # Volume >= 3.5x 20-period average
 MEGA_ATR_BODY_MULTIPLIER = 1.8   # Candle body >= 1.8x ATR
 REQUIRE_SQUEEZE_RELEASE = False  # True = only alert on fresh squeeze fire
+
+# Early Pump Scanner Settings (Catches early altcoin moves without EMA 50/200 wait)
+ENABLE_EARLY_PUMP_SCANNER = True
+EARLY_PUMP_BINANCE_LIMIT = 120   # Wider Binance altcoin pool (pre-filtered by 24h momentum)
+EARLY_PUMP_VOL_MULT = 2.5        # 15m Volume >= 2.5x 20-candle average
+EARLY_PUMP_MIN_RSI = 55.0        # Minimum RSI (no upper cap)
+COINDCX_MIN_24H_CHANGE = 8.0     # CoinDCX INR coin up >= 8% in 24h
+COINDCX_MIN_INR_VOL = 5_000_000  # Minimum ₹50 Lakh 24h volume to avoid illiquid traps
 
 FORCE_SCAN_ALL = False           # True = ignore market-hours checks for testing
 FALLBACK_USDT_INR = 88.0         # Used only if both live rate APIs fail
@@ -104,7 +112,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 
 # ---------------- WINDOWS SLEEP PREVENTION ----------------
 def prevent_windows_sleep(enable: bool = True):
-    """Keeps Windows awake (screen can turn off, system won't sleep) while bot runs."""
     if sys.platform != "win32":
         return
     ES_CONTINUOUS = 0x80000000
@@ -145,7 +152,6 @@ def get_finbert():
     return _FINBERT
 
 def get_market_news_sentiment(category: str) -> tuple[float, str]:
-    """Scores RSS headlines with FinBERT and returns (avg_score, highest_impact_headline)."""
     urls = NEWS_FEEDS.get("GLOBAL_MACRO", []) + NEWS_FEEDS.get(category, [])
     headlines = []
 
@@ -205,9 +211,9 @@ def log_trade_journal(
         sl_inr = round(sl * usdt_inr, 4)
         target_inr = round(target * usdt_inr, 4)
     elif currency == "₹":
-        entry_inr = round(entry, 2)
-        sl_inr = round(sl, 2)
-        target_inr = round(target, 2)
+        entry_inr = round(entry, 4)
+        sl_inr = round(sl, 4)
+        target_inr = round(target, 4)
     else:
         entry_inr = sl_inr = target_inr = ""
 
@@ -260,17 +266,22 @@ def record_alert(symbol: str, signal_type: str):
         """, (symbol, signal_type, time.time()))
 
 # ---------------- LIVE USDT/INR RATE & FORMATTING ----------------
-def get_usdt_inr_rate() -> float:
+def get_coindcx_tickers() -> list[dict]:
     try:
-        resp = SESSION.get("https://api.coindcx.com/exchange/ticker", timeout=10)
+        resp = SESSION.get("https://api.coindcx.com/exchange/ticker", timeout=12)
         resp.raise_for_status()
-        for item in resp.json():
-            if item.get("market") == "USDTINR":
-                rate = float(item["last_price"])
-                logging.info(f"Live USDT/INR rate (CoinDCX): ₹{rate:.2f}")
-                return rate
+        return resp.json()
     except Exception as e:
-        logging.warning(f"CoinDCX USDT/INR fetch failed: {e}")
+        logging.warning(f"CoinDCX ticker fetch failed: {e}")
+        return []
+
+def get_usdt_inr_rate(coindcx_tickers: list[dict] | None = None) -> float:
+    tickers = coindcx_tickers if coindcx_tickers is not None else get_coindcx_tickers()
+    for item in tickers:
+        if item.get("market") == "USDTINR":
+            rate = float(item["last_price"])
+            logging.info(f"Live USDT/INR rate (CoinDCX): ₹{rate:.2f}")
+            return rate
 
     try:
         resp = SESSION.get("https://open.er-api.com/v6/latest/USD", timeout=10)
@@ -365,6 +376,7 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
 
     df["vol_sma20"] = df["volume"].rolling(20).mean()
+    df["high20"] = df["high"].rolling(20).max().shift(1)
     df = add_sqzmom_lb(df)
     return df
 
@@ -490,6 +502,62 @@ def evaluate_signal(
                 sqz_status, news_score, headline, usdt_inr
             )
 
+# ---------------- EARLY PUMP EVALUATOR (NO EMA 50/200 WAIT) ----------------
+def evaluate_early_pump(symbol: str, df: pd.DataFrame, usdt_inr: float):
+    """Catches early altcoin breakouts before EMA 50 crosses EMA 200."""
+    cooldown_key = f"EARLY_{symbol}"
+    if df is None or len(df) < 60 or is_on_cooldown(cooldown_key):
+        return
+
+    df = compute_indicators(df)
+    last = df.iloc[-2]
+    prev = df.iloc[-3]
+
+    if pd.isna(last["atr"]) or pd.isna(last["vol_sma20"]) or last["vol_sma20"] <= 0:
+        return
+    if pd.isna(last["high20"]) or pd.isna(last["sqz_val"]):
+        return
+
+    vol_ratio = float(last["volume"] / last["vol_sma20"])
+    recent_sqz_on = bool(df["sqz_on"].iloc[-5:-2].any())
+    squeeze_released = recent_sqz_on and bool(last["sqz_off"])
+
+    is_early_pump = (
+        last["close"] > last["open"]
+        and last["close"] > last["high20"]
+        and vol_ratio >= EARLY_PUMP_VOL_MULT
+        and last["rsi"] >= EARLY_PUMP_MIN_RSI
+        and last["sqz_val"] > 0
+        and last["sqz_val"] > prev["sqz_val"]
+    )
+
+    if not is_early_pump:
+        return
+
+    price = float(last["close"])
+    atr = float(last["atr"])
+    sl = price - (1.5 * atr)
+    tp = price + (3.0 * atr)
+    sqz_status = "SQUEEZE RELEASE" if squeeze_released else ("Squeeze ON" if last["sqz_on"] else "Squeeze OFF")
+
+    msg = (
+        f"Market: Binance Early Pump ({CRYPTO_INTERVAL})\n"
+        f"Price: {fmt_price(price, '$', usdt_inr)}\n"
+        f"20-Candle High Breakout | Vol: {vol_ratio:.1f}x avg\n"
+        f"RSI: {last['rsi']:.1f} | SQZMOM: {last['sqz_val']:+.4f} ({sqz_status})\n"
+        f"SL: {fmt_price(sl, '$', usdt_inr)}\n"
+        f"Target: {fmt_price(tp, '$', usdt_inr)}"
+    )
+
+    if send_ntfy(f"EARLY PUMP WATCH: {symbol}", msg, priority="default", tags="zap,chart_with_upwards_trend"):
+        record_alert(cooldown_key, "EARLY_PUMP")
+        log_trade_journal(
+            f"Binance Early ({CRYPTO_INTERVAL})", symbol, "EARLY_PUMP", "$",
+            price, sl, tp,
+            float(last["rsi"]), vol_ratio, float(last["sqz_val"]),
+            sqz_status, 0.0, "Early 20-candle high + volume breakout", usdt_inr
+        )
+
 # ---------------- MARKET HOURS HELPERS ----------------
 def is_nse_market_open() -> bool:
     now = datetime.now(IST)
@@ -510,19 +578,15 @@ def is_us_market_open() -> bool:
 def is_weekday() -> bool:
     return datetime.now(IST).weekday() < 5
 
-# ---------------- BINANCE CRYPTO SCANNER ----------------
-def get_top_binance_pairs(limit: int = 30) -> list[str]:
+# ---------------- BINANCE & COINDCX SCANNERS ----------------
+def get_binance_24hr_tickers() -> list[dict]:
     url = "https://data-api.binance.vision/api/v3/ticker/24hr"
     resp = SESSION.get(url, timeout=15)
     resp.raise_for_status()
-    tickers = resp.json()
-
-    usdt_pairs = [
-        t for t in tickers
+    return [
+        t for t in resp.json()
         if t["symbol"].endswith("USDT") and t["symbol"] not in STABLECOINS
     ]
-    usdt_pairs.sort(key=lambda x: float(x["quoteVolume"]), reverse=True)
-    return [t["symbol"] for t in usdt_pairs[:limit]]
 
 def fetch_binance_klines(symbol: str, interval: str = "15m", limit: int = 250) -> pd.DataFrame | None:
     url = "https://data-api.binance.vision/api/v3/klines"
@@ -542,27 +606,99 @@ def fetch_binance_klines(symbol: str, interval: str = "15m", limit: int = 250) -
         logging.warning(f"Binance fetch failed for {symbol}: {e}")
         return None
 
+def scan_coindcx_early_movers(coindcx_tickers: list[dict]):
+    """Scans CoinDCX INR pairs for small-cap early gainers not listed on Binance Spot."""
+    if not coindcx_tickers:
+        return
+
+    logging.info("Scanning CoinDCX INR pairs for early small-cap movers...")
+    for item in coindcx_tickers:
+        market = item.get("market", "")
+        if not market.endswith("INR") or market == "USDTINR":
+            continue
+
+        try:
+            change_24h = float(item.get("change_24_hour") or 0)
+            last_price = float(item.get("last_price") or 0)
+            high_24h = float(item.get("high") or 0)
+            vol_inr = float(item.get("volume") or 0)
+        except ValueError:
+            continue
+
+        if change_24h < COINDCX_MIN_24H_CHANGE or vol_inr < COINDCX_MIN_INR_VOL or last_price <= 0:
+            continue
+
+        # Must be trading within 3% of its 24h high (active breakout, not already dumped)
+        if high_24h > 0 and last_price < (high_24h * 0.97):
+            continue
+
+        cooldown_key = f"EARLY_CDX_{market}"
+        if is_on_cooldown(cooldown_key):
+            continue
+
+        sl = last_price * 0.94
+        tp = last_price * 1.15
+        vol_lakhs = vol_inr / 100_000
+        msg = (
+            f"Market: CoinDCX INR Mover\n"
+            f"Price: {fmt_price(last_price, '₹')}\n"
+            f"24h Change: +{change_24h:.2f}% (Near 24h High)\n"
+            f"24h Volume: ₹{vol_lakhs:,.1f} Lakh\n"
+            f"Ref SL (-6%): {fmt_price(sl, '₹')}\n"
+            f"Ref Target (+15%): {fmt_price(tp, '₹')}"
+        )
+        if send_ntfy(f"EARLY PUMP WATCH: {market}", msg, priority="default", tags="zap,fire"):
+            record_alert(cooldown_key, "EARLY_PUMP_CDX")
+            log_trade_journal(
+                "CoinDCX INR", market, "EARLY_PUMP_CDX", "₹",
+                last_price, sl, tp,
+                0.0, 0.0, 0.0, "24h High Breakout", 0.0,
+                f"CoinDCX +{change_24h:.1f}% | Vol ₹{vol_lakhs:.1f}L"
+            )
+
 def scan_crypto():
-    logging.info("Scanning top Binance USDT pairs...")
-    usdt_inr = get_usdt_inr_rate()
+    logging.info("Scanning Binance USDT pairs & CoinDCX...")
+    coindcx_tickers = get_coindcx_tickers()
+    usdt_inr = get_usdt_inr_rate(coindcx_tickers)
     news_score, headline = get_market_news_sentiment("CRYPTO")
 
     if abs(news_score) < MIN_NEWS_SCORE:
-        logging.info(f"Crypto news neutral ({news_score:+.3f}). Scanning for mega breakouts only...")
+        logging.info(f"Crypto news neutral ({news_score:+.3f}). Main scanner in mega-breakout mode...")
 
     try:
-        pairs = get_top_binance_pairs(TOP_CRYPTO_COUNT)
+        all_usdt = get_binance_24hr_tickers()
     except Exception as e:
-        logging.error(f"Could not fetch Binance top pairs: {e}")
+        logging.error(f"Could not fetch Binance tickers: {e}")
         return
 
-    for symbol in pairs:
-        df = fetch_binance_klines(symbol, CRYPTO_INTERVAL)
+    # 1. Main High-Conviction Scan (Top 30 by 24h volume)
+    by_volume = sorted(all_usdt, key=lambda x: float(x["quoteVolume"]), reverse=True)
+    top_30_symbols = [t["symbol"] for t in by_volume[:TOP_CRYPTO_COUNT]]
+
+    for symbol in top_30_symbols:
+        df = fetch_binance_klines(symbol, CRYPTO_INTERVAL, limit=250)
         evaluate_signal(
             symbol, df, currency="$", market=f"Binance ({CRYPTO_INTERVAL})",
             news_score=news_score, headline=headline, usdt_inr=usdt_inr
         )
-        time.sleep(0.15)
+        if ENABLE_EARLY_PUMP_SCANNER:
+            evaluate_early_pump(symbol, df, usdt_inr)
+        time.sleep(0.12)
+
+    # 2. Early Pump Scan on Wider Altcoin Pool (Ranks 31..120 that are already green > +2%)
+    if ENABLE_EARLY_PUMP_SCANNER:
+        wider_pool = [
+            t["symbol"] for t in by_volume[TOP_CRYPTO_COUNT:EARLY_PUMP_BINANCE_LIMIT]
+            if float(t.get("priceChangePercent", 0)) >= 2.0
+        ]
+        logging.info(f"Early Pump Scanner checking {len(wider_pool)} active Binance altcoins...")
+        for symbol in wider_pool:
+            df = fetch_binance_klines(symbol, CRYPTO_INTERVAL, limit=80)
+            evaluate_early_pump(symbol, df, usdt_inr)
+            time.sleep(0.12)
+
+        # 3. CoinDCX Small-Cap INR Movers
+        scan_coindcx_early_movers(coindcx_tickers)
 
 # ---------------- YFINANCE BATCH HELPER ----------------
 def scan_yfinance_group(
