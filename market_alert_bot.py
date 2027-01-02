@@ -644,7 +644,7 @@ def run_scan_cycle():
     logging.info("Scan cycle complete.")
 
 def send_test_alert():
-    if NTFY_TOPIC == "your_secret_ntfy_topic_here":
+    if NTFY_TOPIC == "my_new_bot_999":
         logging.warning("NTFY_TOPIC is still the default placeholder! Set $env:NTFY_TOPIC first.")
 
     usdt_inr = get_usdt_inr_rate()
